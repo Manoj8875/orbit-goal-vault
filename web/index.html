@@ -1,0 +1,210 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Orbit Goal Vault — save on Stellar, locked until you reach it</title>
+<style>
+  :root{--bg:#0b1020;--card:#151b33;--line:#26305a;--txt:#eef1ff;--mut:#9aa6d8;--acc:#7c5cff;--acc2:#2dd4bf;--bad:#fb7185}
+  *{box-sizing:border-box} body{margin:0;font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;background:radial-gradient(1000px 600px at 80% -10%,#2a1e63,transparent),var(--bg);color:var(--txt)}
+  .wrap{max-width:680px;margin:0 auto;padding:20px 16px 60px}
+  h1{font-size:28px;margin:14px 0 4px} .sub{color:var(--mut);margin:0 0 18px;line-height:1.45}
+  .card{background:var(--card);border:1px solid var(--line);border-radius:16px;padding:16px;margin:14px 0}
+  label{display:block;font-size:13px;color:var(--mut);margin:10px 0 4px}
+  input{width:100%;padding:12px;border-radius:10px;border:1px solid var(--line);background:#0e1430;color:var(--txt);font-size:16px}
+  button{background:var(--acc);color:#fff;border:0;border-radius:10px;padding:12px 16px;font-size:15px;font-weight:600;cursor:pointer}
+  button.ghost{background:transparent;border:1px solid var(--line);color:var(--txt)}
+  button:disabled{opacity:.5;cursor:wait}
+  .row{display:flex;gap:10px;flex-wrap:wrap;align-items:center}
+  .bar{height:12px;background:#0e1430;border-radius:99px;overflow:hidden;margin:10px 0}
+  .fill{height:100%;background:linear-gradient(90deg,var(--acc),var(--acc2));border-radius:99px;transition:width .4s}
+  .mut{color:var(--mut);font-size:13px} .big{font-size:20px;font-weight:700}
+  .pill{display:inline-block;padding:2px 10px;border-radius:99px;border:1px solid var(--line);font-size:12px;color:var(--mut)}
+  .pill.hot{color:#fbbf24;border-color:#fbbf24} .pill.ok{color:var(--acc2);border-color:var(--acc2)} .pill.lock{color:var(--bad);border-color:var(--bad)}
+  a{color:var(--acc2)} code{word-break:break-all;font-size:12px}
+  #log{white-space:pre-wrap;font-size:13px;color:var(--mut)}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>🛰️ Orbit Goal Vault</h1>
+  <p class="sub">Set a savings goal on <b>Stellar testnet</b>. Your XLM is locked in a Soroban
+  smart contract until you reach the target — or the deadline passes. No early exit.
+  That discipline is the product.</p>
+
+  <div class="card">
+    <div class="row" style="justify-content:space-between">
+      <div><div class="mut">Demo wallet (testnet only)</div><code id="addr">…</code></div>
+      <div class="big" id="bal">— XLM</div>
+    </div>
+    <div class="row" style="margin-top:10px">
+      <button class="ghost" id="fund">Get free testnet XLM (friendbot)</button>
+      <span class="mut">Contract: <code id="cid"></code></span>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="big">Create a goal</div>
+    <label>Goal name</label><input id="gname" placeholder="New phone" maxlength="40">
+    <label>Target (XLM)</label><input id="gtarget" type="number" min="1" step="any" placeholder="50">
+    <label>Deadline</label><input id="gdate" type="date">
+    <div style="margin-top:14px"><button id="create">Create goal &amp; lock the rules</button></div>
+  </div>
+
+  <div id="goals"></div>
+  <div class="card"><div class="mut">Activity</div><div id="log">Ready.</div></div>
+  <p class="mut">Testnet demo — no real funds. Built for Stellar Hacks: Full Orbit.
+  <a href="https://github.com/Manoj8875/orbit-goal-vault">Source code</a></p>
+</div>
+
+<script src="stellar-sdk.min.js"></script>
+<script>
+const { Keypair, Contract, TransactionBuilder, Networks, rpc, nativeToScVal, scValToNative, Address, BASE_FEE } = StellarSdk;
+
+const CONTRACT_ID = "CBP6YBVO7BM7WHR7564Z6PZHJTSN3CT7XLNXTSGYBE3QEKNGHVPB35H3";
+const RPC_URL = "https://soroban-testnet.stellar.org";
+const server = new rpc.Server(RPC_URL);
+const contract = new Contract(CONTRACT_ID);
+const $ = id => document.getElementById(id);
+const log = m => { $("log").textContent = m; };
+const XLM = 10_000_000n;
+
+// Demo keypair persisted locally (testnet only, never use for real funds).
+let secret = localStorage.getItem("ogv_secret");
+if (!secret) { secret = Keypair.random().secret(); localStorage.setItem("ogv_secret", secret); }
+const kp = Keypair.fromSecret(secret);
+$("addr").textContent = kp.publicKey();
+$("cid").textContent = CONTRACT_ID;
+$("gdate").value = new Date(Date.now() + 30*864e5).toISOString().slice(0,10);
+
+async function balance() {
+  try {
+    const r = await fetch(`https://horizon-testnet.stellar.org/accounts/${kp.publicKey()}`);
+    if (!r.ok) { $("bal").textContent = "0 XLM (unfunded)"; return; }
+    const j = await r.json();
+    const n = j.balances.find(b => b.asset_type === "native");
+    $("bal").textContent = `${Number(n.balance).toFixed(2)} XLM`;
+  } catch { $("bal").textContent = "— XLM"; }
+}
+
+async function call(method, args, {send=false} = {}) {
+  const account = await server.getAccount(kp.publicKey());
+  const tx = new TransactionBuilder(account, { fee: BASE_FEE, networkPassphrase: Networks.TESTNET })
+    .addOperation(contract.call(method, ...args)).setTimeout(60).build();
+  const sim = await server.simulateTransaction(tx);
+  if (rpc.Api.isSimulationError(sim)) throw new Error(sim.error);
+  if (!send) return scValToNative(sim.result.retval);
+  const prepared = rpc.assembleTransaction(tx, sim).build();
+  prepared.sign(kp);
+  const res = await server.sendTransaction(prepared);
+  if (res.status === "ERROR") throw new Error(JSON.stringify(res.errorResult));
+  let got = await server.getTransaction(res.hash);
+  while (got.status === "NOT_FOUND") { await new Promise(r=>setTimeout(r,1500)); got = await server.getTransaction(res.hash); }
+  if (got.status !== "SUCCESS") throw new Error("Transaction failed: " + got.status);
+  return { hash: res.hash, value: got.returnValue ? scValToNative(got.returnValue) : null };
+}
+
+const addr = a => new Address(a).toScVal();
+const i128 = n => nativeToScVal(BigInt(n), { type: "i128" });
+const u64 = n => nativeToScVal(BigInt(n), { type: "u64" });
+const fmt = stroops => (Number(BigInt(stroops)) / 1e7).toLocaleString(undefined,{maximumFractionDigits:2});
+
+async function refresh() {
+  await balance();
+  try {
+    const count = Number(await call("goal_count", []));
+    const mine = [];
+    for (let id = 1; id <= count; id++) {
+      const g = await call("get_goal", [u64(id)]);
+      if (g.owner === kp.publicKey()) mine.push({ id, g });
+    }
+    $("goals").innerHTML = mine.length ? "" :
+      `<div class="card mut">No goals yet for this wallet — create your first one above.</div>`;
+    for (const { id, g } of mine.reverse()) renderGoal(id, g);
+  } catch (e) {
+    log(/not found/i.test(e.message)
+      ? "Wallet not funded yet — tap \"Get free testnet XLM\" above, then create your first goal."
+      : "Could not load goals: " + e.message);
+  }
+}
+
+function renderGoal(id, g) {
+  const now = Math.floor(Date.now()/1000);
+  const pct = Math.min(100, Number(BigInt(g.saved) * 100n / BigInt(g.target)));
+  const daysLeft = Math.max(0, Math.ceil((Number(g.deadline) - now) / 86400));
+  const reached = BigInt(g.saved) >= BigInt(g.target);
+  const unlocked = reached || now >= Number(g.deadline);
+  // Projection: average saved per day since creation -> ETA.
+  const daysIn = Math.max(1, (now - Number(g.created_at)) / 86400);
+  const perDay = Number(BigInt(g.saved)) / 1e7 / daysIn;
+  const left = Number(BigInt(g.target) - BigInt(g.saved)) / 1e7;
+  const eta = perDay > 0 && left > 0 ? `At ${perDay.toFixed(2)} XLM/day you finish in ~${Math.ceil(left/perDay)} days.` : "";
+  const el = document.createElement("div");
+  el.className = "card";
+  el.innerHTML = `
+    <div class="row" style="justify-content:space-between">
+      <div class="big">${g.name}</div>
+      ${g.withdrawn ? '<span class="pill ok">Withdrawn ✓</span>'
+        : reached ? '<span class="pill ok">Goal reached 🎉</span>'
+        : unlocked ? '<span class="pill ok">Deadline passed — unlocked</span>'
+        : '<span class="pill lock">🔒 Locked</span>'}
+    </div>
+    <div class="bar"><div class="fill" style="width:${pct}%"></div></div>
+    <div class="row" style="justify-content:space-between">
+      <span><b>${fmt(g.saved)}</b> / ${fmt(g.target)} XLM (${pct}%)</span>
+      <span class="pill hot">🔥 ${g.streak_days}-day streak</span>
+    </div>
+    <p class="mut">${daysLeft} days to deadline · ${g.deposit_count} deposits. ${eta}</p>
+    ${g.withdrawn ? "" : `
+    <div class="row">
+      <input type="number" min="0.1" step="any" placeholder="Deposit XLM" id="dep-${id}" style="flex:1">
+      <button data-dep="${id}">Deposit</button>
+      <button class="ghost" data-wd="${id}" ${unlocked ? "" : "disabled title='Locked until goal or deadline'"}>Withdraw</button>
+    </div>`}`;
+  $("goals").appendChild(el);
+  el.querySelector("[data-dep]")?.addEventListener("click", async ev => {
+    const amt = parseFloat($("dep-"+id).value);
+    if (!(amt > 0)) return log("Enter a deposit amount first.");
+    ev.target.disabled = true; log(`Depositing ${amt} XLM into goal #${id}…`);
+    try {
+      const r = await call("deposit", [addr(kp.publicKey()), u64(id), i128(Math.round(amt*1e7))], {send:true});
+      log(`Deposited ✓ tx ${r.hash}`); await refresh();
+    } catch(e){ log("Deposit failed: " + e.message); ev.target.disabled = false; }
+  });
+  el.querySelector("[data-wd]")?.addEventListener("click", async ev => {
+    ev.target.disabled = true; log(`Withdrawing goal #${id}…`);
+    try {
+      const r = await call("withdraw", [u64(id)], {send:true});
+      log(`Withdrawn ${fmt(r.value)} XLM ✓ tx ${r.hash}`); await refresh();
+    } catch(e){ log("Withdraw failed: " + e.message); ev.target.disabled = false; }
+  });
+}
+
+$("fund").onclick = async () => {
+  log("Asking friendbot for testnet XLM…");
+  try {
+    const r = await fetch(`https://friendbot.stellar.org?addr=${kp.publicKey()}`);
+    log(r.ok ? "Funded ✓" : "Friendbot said no (already funded recently?)");
+  } catch { log("Could not reach friendbot — check your connection and retry."); }
+  await refresh();
+};
+
+$("create").onclick = async ev => {
+  const name = $("gname").value.trim() || "My goal";
+  const target = parseFloat($("gtarget").value);
+  const deadline = Math.floor(new Date($("gdate").value + "T23:59:59").getTime()/1000);
+  if (!(target > 0) || !(deadline > Date.now()/1000)) return log("Set a target and a future deadline.");
+  ev.target.disabled = true; log(`Creating goal "${name}"…`);
+  try {
+    const r = await call("create_goal",
+      [addr(kp.publicKey()), nativeToScVal(name, {type:"string"}), i128(Math.round(target*1e7)), u64(deadline)],
+      {send:true});
+    log(`Goal #${r.value} created ✓ tx ${r.hash}`); await refresh();
+  } catch(e){ log("Create failed: " + e.message); }
+  ev.target.disabled = false;
+};
+
+refresh();
+</script>
+</body>
+</html>
